@@ -368,6 +368,10 @@ pub(crate) async fn ingest_stanza_observed(
                         } else {
                             MissedReason::Offline
                         },
+                        // The stale offer declares the modality, so pass it on: this is
+                        // the consumer's only notice of the call, and it cannot recover
+                        // video-ness from anywhere else.
+                        call.action.is_video(),
                     )),
                 });
         }
@@ -532,6 +536,9 @@ pub(crate) async fn ingest_stanza_observed(
                     cid,
                     ts,
                     MissedReason::Remote,
+                    // Built from a `<terminate>`, which carries no modality:
+                    // `None` rather than a guess.
+                    None,
                 )))
             }
             reason => elsewhere_outcome(reason).map(|outcome| {

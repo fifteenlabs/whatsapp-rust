@@ -216,6 +216,10 @@ async fn handle_signal_only(
                             } else {
                                 MissedReason::Offline
                             },
+                            // The stale offer declares the modality, so pass it on: this is
+                            // the consumer's only notice of the call, and it cannot recover
+                            // video-ness from anywhere else.
+                            call.action.is_video(),
                         )),
                     };
                     client.core.event_bus.dispatch(event);
@@ -5395,6 +5399,7 @@ mod tests {
             "C-FILLER".to_string(),
             wacore::time::Timestamp::from_secs(1766847151).expect("valid fixture secs"),
             MissedReason::Ended,
+            None,
         ))));
 
         let ended = |id: &str, enc: &[u8]| {
