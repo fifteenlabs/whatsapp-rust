@@ -1789,6 +1789,78 @@ impl Client {
         Err(PdoError::RecoveryConnectionChanged)
     }
 
+    /// Ask the primary phone to re-upload stickers it knows by SHA-256.
+    ///
+    /// The CDN evicts sticker blobs long before the phone forgets them: a
+    /// freshly-paired companion receives favorite and recent sticker
+    /// *metadata* whose `directPath`s already 403/410. WA Web recovers
+    /// exactly this way — `UPLOAD_STICKER` makes the phone re-upload the blob
+    /// and answer with a complete fresh [`wa::message::StickerMessage`],
+    /// surfaced here as [`Event::StickerReupload`] per sticker.
+    ///
+    /// Hashes are the raw 32-byte SHA-256 of the webp; the wire field is its
+    /// standard-base64 form, the same spelling the `favoriteSticker` app-state
+    /// index uses.
+    ///
+    /// [`Event::StickerReupload`]: wacore::types::events::Event::StickerReupload
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.pdo.sticker_reupload", level = "debug", skip_all, fields(count = file_sha256s.len()), err(Debug)))]
+    pub async fn request_sticker_reupload(
+        self: &Arc<Self>,
+        file_sha256s: &[Vec<u8>],
+    ) -> Result<String, PdoError> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        if file_sha256s.is_empty() {
+            return Err(PdoError::Internal("no sticker hashes to request".into()));
+        }
+        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let peer_target = self_peer_target(&device_snapshot)?;
+
+        let pdo_request = {
+            let mut proto = wa::message::PeerDataOperationRequestMessage::default();
+            proto.peer_data_operation_request_type =
+                Some(wa::message::PeerDataOperationRequestType::UPLOAD_STICKER);
+            proto.request_sticker_reupload = file_sha256s
+                .iter()
+                .map(|hash| {
+                    let mut proto =
+                        wa::message::peer_data_operation_request_message::RequestStickerReupload::default();
+                    proto.file_sha256 = Some(STANDARD.encode(hash));
+                    proto
+                })
+                .collect();
+            proto
+        };
+
+        let protocol_message = {
+            let mut proto = wa::message::ProtocolMessage::default();
+            proto.r#type =
+                Some(wa::message::protocol_message::Type::PEER_DATA_OPERATION_REQUEST_MESSAGE);
+            proto.peer_data_operation_request_message = waproto::protobuf::MessageField::some(pdo_request);
+            proto
+        };
+
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.protocol_message = waproto::protobuf::MessageField::some(protocol_message);
+            proto
+        };
+
+        info!(
+            "Sending PDO sticker re-upload request for {} sticker(s) to {}",
+            file_sha256s.len(),
+            peer_target.observe()
+        );
+
+        let request_id = self.generate_message_id();
+        self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
+            .await?;
+        self.send_peer_message_with_id(peer_target, &msg, request_id.as_str())
+            .await?;
+        Ok(request_id.into_string())
+    }
+
     /// Sends a peer message using an ID recorded before the send starts.
     async fn send_peer_message_with_id(
         self: &Arc<Self>,
@@ -1845,6 +1917,12 @@ impl Client {
             Some(PdoType::PLACEHOLDER_MESSAGE_RESEND) => (true, false, false),
             Some(PdoType::FULL_HISTORY_SYNC_ON_DEMAND) => (false, true, false),
             Some(PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY) => (false, false, true),
+            Some(PdoType::UPLOAD_STICKER) => {
+                for result in &response.peer_data_operation_result {
+                    self.handle_sticker_reupload_result(result, request_id);
+                }
+                return;
+            }
             None => (true, true, true),
             Some(_) => return,
         };
@@ -1915,6 +1993,51 @@ impl Client {
                 );
             }
         }
+    }
+
+    /// Surface one sticker the primary re-uploaded for
+    /// [`Self::request_sticker_reupload`].
+    fn handle_sticker_reupload_result(
+        &self,
+        result: &wa::message::peer_data_operation_request_response_message::PeerDataOperationResult,
+        request_id: &str,
+    ) {
+        let upload_result = result
+            .media_upload_result
+            .unwrap_or(wa::media_retry_notification::ResultType::SUCCESS);
+        if upload_result != wa::media_retry_notification::ResultType::SUCCESS {
+            warn!(
+                "PDO sticker re-upload failed on the phone: {upload_result:?} (request_id={request_id})"
+            );
+            return;
+        }
+        let Some(sticker) = result.sticker_message.as_option() else {
+            warn!("PDO sticker re-upload result carried no sticker (request_id={request_id})");
+            return;
+        };
+        if sticker
+            .file_sha256
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+            || sticker
+                .direct_path
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        {
+            warn!(
+                "PDO sticker re-upload response missing fileSha256/directPath (request_id={request_id})"
+            );
+            return;
+        }
+        self.core
+            .event_bus
+            .dispatch(wacore::types::events::Event::StickerReupload(
+                wacore::types::events::StickerReupload::builder()
+                    .sticker(Box::new(sticker.clone()))
+                    .build(),
+            ));
     }
 
     /// Apply a collection the primary sent back after a snapshot we refused.
