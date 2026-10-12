@@ -91,7 +91,11 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | ChatThemeUpdate
         | NoteEditUpdate
         | DeviceAgentUpdate
-        | ChatAssignmentUpdate => Some(false),
+        | ChatAssignmentUpdate
+        // fifteenlabs extensions.
+        | PushNameBatch
+        | LidPnBatch
+        | StickerReupload => Some(false),
         _ => None,
     }
 }
