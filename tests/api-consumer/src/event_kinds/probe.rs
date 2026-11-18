@@ -96,7 +96,8 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | PushNameBatch
         | LidPnBatch
         | StickerReupload
-        | BlocklistChanged => Some(false),
+        | BlocklistChanged
+        | PrivacySettingsChanged => Some(false),
         _ => None,
     }
 }
