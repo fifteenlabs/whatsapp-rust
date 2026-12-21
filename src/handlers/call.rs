@@ -205,22 +205,26 @@ async fn handle_signal_only(
                     let call_id = call.action.call_id().to_string();
                     let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
                         Some(outcome) if call.call_ended => Event::CallEndedElsewhere(
-                            CallEndedElsewhere::new(from, call_id, timestamp, outcome),
+                            CallEndedElsewhere::new(from, call_id, timestamp, outcome)
+                                .of_offer(&call.action),
                         ),
-                        _ => Event::MissedCall(MissedCall::new(
-                            from,
-                            call_id,
-                            timestamp,
-                            if call.call_ended {
-                                MissedReason::Ended
-                            } else {
-                                MissedReason::Offline
-                            },
-                            // The stale offer declares the modality, so pass it on: this is
-                            // the consumer's only notice of the call, and it cannot recover
-                            // video-ness from anywhere else.
-                            call.action.is_video(),
-                        )),
+                        _ => Event::MissedCall(
+                            MissedCall::new(
+                                from,
+                                call_id,
+                                timestamp,
+                                if call.call_ended {
+                                    MissedReason::Ended
+                                } else {
+                                    MissedReason::Offline
+                                },
+                                // The stale offer declares the modality, so pass it on: this is
+                                // the consumer's only notice of the call, and it cannot recover
+                                // video-ness from anywhere else.
+                                call.action.is_video(),
+                            )
+                            .in_group(call.action.is_group()),
+                        ),
                     };
                     client.core.event_bus.dispatch(event);
                 }
@@ -5295,6 +5299,77 @@ mod tests {
             .flush(&*client.runtime, std::time::Duration::from_secs(5))
             .await;
         crate::test_utils::wait_for_outbound_tasks(client).await;
+    }
+
+    // A stale offer is the consumer's only notice of the call, so what it said about the call
+    // rides on the notice: the modality on the ended-elsewhere form as well as the missed one,
+    // and whether it announced a group call, which `from` alone cannot tell apart from a 1:1.
+    #[tokio::test]
+    async fn stale_offer_notice_carries_modality_and_group() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let offer = |call_id: &str, reason: &str, video: bool, group: bool| {
+            let mut offer = NodeBuilder::new("offer")
+                .attr("call-creator", fake_caller_lid())
+                .attr("call-id", call_id)
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", reason);
+            if group {
+                offer = offer.attr("group-jid", Jid::new("120363000000000001", Server::Group));
+            }
+            let mut children = vec![
+                NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build(),
+            ];
+            if video {
+                children.push(NodeBuilder::new("video").build());
+            }
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", format!("STANZA-{call_id}"))
+                .attr("t", "1766847151")
+                .children([offer.children(children).build()])
+                .build()
+        };
+        for node in [
+            offer("CALL-ELSEWHERE-VIDEO", "accepted_elsewhere", true, false),
+            offer("CALL-ELSEWHERE-AUDIO", "rejected_elsewhere", false, false),
+            offer("CALL-ELSEWHERE-GROUP", "accepted_elsewhere", false, true),
+            offer("CALL-MISSED-GROUP", "timeout", true, true),
+            offer("CALL-MISSED-DIRECT", "timeout", false, false),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+        }
+
+        let mut seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::CallEndedElsewhere(e) => {
+                    seen.push((e.call_id.clone(), e.is_video, e.is_group));
+                }
+                Event::MissedCall(m) => seen.push((m.call_id.clone(), m.is_video, m.is_group)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                ("CALL-ELSEWHERE-VIDEO".to_string(), Some(true), false),
+                ("CALL-ELSEWHERE-AUDIO".to_string(), Some(false), false),
+                ("CALL-ELSEWHERE-GROUP".to_string(), Some(false), true),
+                ("CALL-MISSED-GROUP".to_string(), Some(true), true),
+                ("CALL-MISSED-DIRECT".to_string(), Some(false), false),
+            ]
+        );
     }
 
     // The same encrypted stale offer driven through the full router: the notice dedups

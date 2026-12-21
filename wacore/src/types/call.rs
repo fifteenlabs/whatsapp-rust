@@ -293,6 +293,19 @@ impl CallAction {
         }
     }
 
+    /// Whether this action opens a group call.
+    ///
+    /// An `<offer>` says so by carrying a `group-jid`, the `<offer_notice>` fan-out by its
+    /// `type="group"`. Every other action answers `false`: like the modality, the fact is only
+    /// stated when the call is announced.
+    pub fn is_group(&self) -> bool {
+        match self {
+            Self::Offer { group_jid, .. } => group_jid.is_some(),
+            Self::OfferNotice { is_group, .. } => *is_group,
+            _ => false,
+        }
+    }
+
     pub fn call_creator(&self) -> &Jid {
         match self {
             Self::Offer { call_creator, .. }
@@ -435,6 +448,12 @@ pub struct MissedCall {
     /// has to guess, and rendering a missed video call as an audio one is a
     /// visible lie rather than a missing detail. See [`CallAction::is_video`].
     pub is_video: Option<bool>,
+    /// The stale action announced a group call. A consumer that files 1:1 calls under the
+    /// caller's chat has nothing else to tell the two apart: `from` is a member either way.
+    /// `false` for [`MissedReason::Remote`], whose `<terminate>` does not say. See
+    /// [`CallAction::is_group`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_group: bool,
 }
 
 impl MissedCall {
@@ -453,7 +472,14 @@ impl MissedCall {
             timestamp,
             reason,
             is_video,
+            is_group: false,
         }
+    }
+
+    /// Mark the notice as one for a group call, from the stale action that announced it.
+    pub fn in_group(mut self, is_group: bool) -> Self {
+        self.is_group = is_group;
+        self
     }
 }
 
@@ -491,6 +517,16 @@ pub struct CallEndedElsewhere {
     #[serde(with = "crate::time::serde_seconds")]
     pub timestamp: Timestamp,
     pub outcome: ElsewhereOutcome,
+    /// Whether the call was video, when the notice was built from the ended `<offer>`. That
+    /// offer is the consumer's only notice of the call, exactly as for [`MissedCall`], so the
+    /// modality rides along. `None` for the live `<terminate>` form, which follows an offer the
+    /// consumer has already seen and does not repeat it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_video: Option<bool>,
+    /// The ended `<offer>` announced a group call. `false` for the live `<terminate>` form. See
+    /// [`CallAction::is_group`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_group: bool,
 }
 
 impl CallEndedElsewhere {
@@ -507,7 +543,17 @@ impl CallEndedElsewhere {
             call_id,
             timestamp,
             outcome,
+            is_video: None,
+            is_group: false,
         }
+    }
+
+    /// Carry what the ended `<offer>` said about the call: its modality and whether it is a
+    /// group call.
+    pub fn of_offer(mut self, offer: &CallAction) -> Self {
+        self.is_video = offer.is_video();
+        self.is_group = offer.is_group();
+        self
     }
 }
 

@@ -357,22 +357,26 @@ pub(crate) async fn ingest_stanza_observed(
             out.notices
                 .push(match elsewhere_outcome(call.terminate_reason.as_deref()) {
                     Some(outcome) if call.call_ended => CallNotice::EndedElsewhere(
-                        CallEndedElsewhere::new(from, call_id, timestamp, outcome),
+                        CallEndedElsewhere::new(from, call_id, timestamp, outcome)
+                            .of_offer(&call.action),
                     ),
-                    _ => CallNotice::Missed(MissedCall::new(
-                        from,
-                        call_id,
-                        timestamp,
-                        if call.call_ended {
-                            MissedReason::Ended
-                        } else {
-                            MissedReason::Offline
-                        },
-                        // The stale offer declares the modality, so pass it on: this is
-                        // the consumer's only notice of the call, and it cannot recover
-                        // video-ness from anywhere else.
-                        call.action.is_video(),
-                    )),
+                    _ => CallNotice::Missed(
+                        MissedCall::new(
+                            from,
+                            call_id,
+                            timestamp,
+                            if call.call_ended {
+                                MissedReason::Ended
+                            } else {
+                                MissedReason::Offline
+                            },
+                            // The stale offer declares the modality, so pass it on: this is
+                            // the consumer's only notice of the call, and it cannot recover
+                            // video-ness from anywhere else.
+                            call.action.is_video(),
+                        )
+                        .in_group(call.action.is_group()),
+                    ),
                 });
         }
         return out;
